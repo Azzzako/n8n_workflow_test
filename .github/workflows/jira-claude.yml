@@ -1,0 +1,226 @@
+# Copia adaptada de .github/workflows/jira-claude.yml de AprendeFCS/Aprende2026.
+# Diferencias: runner de GitHub (este repo no tiene runner propio), sin pasos de bun/lint/test/build
+# y prompt propio para un repositorio sandbox. El Action original no se modifica.
+name: Jira → Claude (sandbox)
+
+on:
+  workflow_dispatch:
+    inputs:
+      issue_key:
+        description: Clave del ticket de Jira (p. ej. APR-123)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: jira-claude-${{ inputs.issue_key }}
+  cancel-in-progress: false
+
+env:
+  ISSUE_KEY: ${{ inputs.issue_key }}
+  BASE_BRANCH: main
+  FRONT_LABEL: ${{ vars.JIRA_FRONT_LABEL || 'claude' }}
+  CLAUDE_MODEL: ${{ vars.CLAUDE_MODEL || 'claude-opus-5-5' }}
+  JIRA_BASE_URL: ${{ vars.JIRA_BASE_URL }}
+  RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+jobs:
+  claude:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Validar la clave del ticket
+        run: |
+          if [[ ! "$ISSUE_KEY" =~ ^[A-Z][A-Z0-9]+-[0-9]+$ ]]; then
+            echo "::error::Clave de Jira inválida: $ISSUE_KEY"
+            exit 1
+          fi
+          if [[ -z "$JIRA_BASE_URL" ]]; then
+            echo "::error::Falta la variable JIRA_BASE_URL"
+            exit 1
+          fi
+
+      - name: Preparar el directorio del ticket
+        run: |
+          issue_dir="$RUNNER_TEMP/jira-issue"
+          rm -rf "$issue_dir"
+          mkdir -p "$issue_dir/attachments"
+          echo "ISSUE_DIR=$issue_dir" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BASE_BRANCH }}
+          persist-credentials: false
+
+      - name: Leer el ticket de Jira
+        id: issue
+        env:
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+        run: |
+          curl -fsS -u "$JIRA_EMAIL:$JIRA_API_TOKEN" -H 'Accept: application/json' \
+            "$JIRA_BASE_URL/rest/api/2/issue/$ISSUE_KEY?fields=summary,description,environment,labels,attachment,issuetype" \
+            -o "$ISSUE_DIR/issue.json"
+
+          if ! jq -e --arg l "$FRONT_LABEL" '.fields.labels | index($l)' "$ISSUE_DIR/issue.json" > /dev/null; then
+            echo "::error::$ISSUE_KEY no tiene la etiqueta $FRONT_LABEL"
+            exit 1
+          fi
+
+          jq -r '"# \(.key): \(.fields.summary)\n\n## Descripción\n\n\(.fields.description // "(sin descripción)")\n\n## Entorno\n\n\(.fields.environment // "-")"' \
+            "$ISSUE_DIR/issue.json" > "$ISSUE_DIR/issue.md"
+
+          jq -r 'limit(10; .fields.attachment[]? | select(.mimeType | startswith("image/")) | select(.size < 5000000))
+                 | [.id, .filename, .content] | @tsv' "$ISSUE_DIR/issue.json" |
+            while IFS=$'\t' read -r id name url; do
+              safe="$id-$(printf '%s' "$name" | tr -c 'A-Za-z0-9._-' '_')"
+              curl -fsSL -u "$JIRA_EMAIL:$JIRA_API_TOKEN" "$url" -o "$ISSUE_DIR/attachments/$safe"
+            done
+
+          summary=$(jq -r '.fields.summary' "$ISSUE_DIR/issue.json")
+          slug=$(printf '%s' "$summary" | iconv -c -f utf-8 -t ascii//TRANSLIT | tr -d "'\"^~\`" | tr '[:upper:]' '[:lower:]' |
+            sed -E 's/[^a-z0-9]+/-/g; s/^-+//' | cut -c1-40 | sed -E 's/-+$//')
+
+          issue_type=$(jq -r '.fields.issuetype.name // ""' "$ISSUE_DIR/issue.json")
+          if [[ "$issue_type" =~ ^([Ee]rror|[Bb]ug|[Ii]ncidencia|[Ff]allo)$ ]] ||
+            jq -e '.fields.labels | map(ascii_downcase) | index("bug") or index("fix")' "$ISSUE_DIR/issue.json" > /dev/null; then
+            kind=fix
+          else
+            kind=feat
+          fi
+          {
+            echo "kind=$kind"
+            echo "branch=$kind/$ISSUE_KEY-${slug:-ticket}"
+            echo "summary<<__EOF__"
+            echo "$summary"
+            echo "__EOF__"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Evitar trabajo duplicado
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          existing=$(git ls-remote --heads "https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY.git" \
+            "feat/$ISSUE_KEY-*" "fix/$ISSUE_KEY-*")
+          if [[ -n "$existing" ]]; then
+            echo "::error::Ya existe una rama para $ISSUE_KEY: ${existing##*refs/heads/}"
+            exit 1
+          fi
+
+      - name: Avisar en Jira que Claude empezó
+        env:
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+          BRANCH: ${{ steps.issue.outputs.branch }}
+        run: |
+          jq -n --arg b "Claude empezó a trabajar en la rama {{$BRANCH}}. Ejecución: $RUN_URL" '{body: $b}' |
+            curl -fsS -u "$JIRA_EMAIL:$JIRA_API_TOKEN" -H 'Content-Type: application/json' \
+              -X POST "$JIRA_BASE_URL/rest/api/2/issue/$ISSUE_KEY/comment" --data @- > /dev/null
+
+      - name: Instalar Claude Code
+        run: |
+          curl -fsSL https://claude.ai/install.sh | bash
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Claude resuelve el ticket
+        env:
+          IN_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          IN_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+        run: |
+          [[ -n "$IN_API_KEY" ]] && export ANTHROPIC_API_KEY="$IN_API_KEY"
+          [[ -n "$IN_OAUTH_TOKEN" ]] && export CLAUDE_CODE_OAUTH_TOKEN="$IN_OAUTH_TOKEN"
+          unset IN_API_KEY IN_OAUTH_TOKEN
+
+          sed "s|__ISSUE_DIR__|$ISSUE_DIR|g" .github/jira-claude/prompt.md > "$ISSUE_DIR/prompt.md"
+
+          claude -p "$(cat "$ISSUE_DIR/prompt.md")" \
+            --model "$CLAUDE_MODEL" \
+            --max-turns 40 \
+            --add-dir "$ISSUE_DIR" \
+            --allowedTools "Read,Edit,Write,Glob,Grep,Bash(git status:*),Bash(git diff:*)" \
+            --disallowedTools "WebFetch,WebSearch" \
+            --output-format text > "$ISSUE_DIR/claude-summary.md"
+
+          cat "$ISSUE_DIR/claude-summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Revisar los cambios
+        id: changes
+        run: |
+          git add -A
+          if git diff --cached --quiet; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          forbidden=$(git diff --cached --name-only | grep -E '^(\.github/|README\.md$|\.env)' || true)
+          if [[ -n "$forbidden" ]]; then
+            echo "::error::Claude modificó archivos protegidos:"$'\n'"$forbidden"
+            exit 1
+          fi
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Commit, push y PR en borrador
+        id: pr
+        if: steps.changes.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ steps.issue.outputs.branch }}
+          KIND: ${{ steps.issue.outputs.kind }}
+          SUMMARY: ${{ steps.issue.outputs.summary }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch -c "$BRANCH"
+          git commit -q -F - <<EOF
+          $KIND($ISSUE_KEY): $SUMMARY
+
+          $JIRA_BASE_URL/browse/$ISSUE_KEY
+
+          Co-Authored-By: Claude <noreply@anthropic.com>
+          EOF
+          git push -q "https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY.git" "HEAD:refs/heads/$BRANCH"
+
+          {
+            echo "Jira: [$ISSUE_KEY]($JIRA_BASE_URL/browse/$ISSUE_KEY) · [Ejecución]($RUN_URL)"
+            echo
+            cat "$ISSUE_DIR/claude-summary.md"
+            echo
+            echo '🤖 Generado con [Claude Code](https://claude.com/claude-code) desde Jira'
+          } > "$ISSUE_DIR/pr-body.md"
+          url=$(gh pr create --draft --base "$BASE_BRANCH" --head "$BRANCH" \
+            --title "[$ISSUE_KEY] $SUMMARY" --body-file "$ISSUE_DIR/pr-body.md")
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+
+      - name: Comentar el resultado en Jira
+        env:
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+          PR_URL: ${{ steps.pr.outputs.url }}
+          TRANSITION_ID: ${{ vars.JIRA_REVIEW_TRANSITION_ID }}
+        run: |
+          if [[ -n "$PR_URL" ]]; then
+            head="Claude abrió un PR en borrador: $PR_URL"
+          else
+            head="Claude no hizo cambios en el código."
+          fi
+          jq -n --arg h "$head" --rawfile s "$ISSUE_DIR/claude-summary.md" '{body: ($h + "\n\n{noformat}\n" + $s + "\n{noformat}")}' |
+            curl -fsS -u "$JIRA_EMAIL:$JIRA_API_TOKEN" -H 'Content-Type: application/json' \
+              -X POST "$JIRA_BASE_URL/rest/api/2/issue/$ISSUE_KEY/comment" --data @- > /dev/null
+
+          if [[ -n "$PR_URL" && -n "$TRANSITION_ID" ]]; then
+            jq -n --arg id "$TRANSITION_ID" '{transition: {id: $id}}' |
+              curl -fsS -u "$JIRA_EMAIL:$JIRA_API_TOKEN" -H 'Content-Type: application/json' \
+                -X POST "$JIRA_BASE_URL/rest/api/2/issue/$ISSUE_KEY/transitions" --data @- > /dev/null
+
+      - name: Avisar en Jira si falló
+        if: failure() && env.JIRA_BASE_URL != ''
+        env:
+          JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+          JIRA_API_TOKEN: ${{ secrets.JIRA_API_TOKEN }}
+        run: |
+          [[ "$ISSUE_KEY" =~ ^[A-Z][A-Z0-9]+-[0-9]+$ ]] || exit 0
+          jq -n --arg b "La ejecución de Claude falló. Revisa el log: $RUN_URL" '{body: $b}' |
+            curl -sS -u "$JIRA_EMAIL:$JIRA_API_TOKEN" -H 'Content-Type: application/json' \
+              -X POST "$JIRA_BASE_URL/rest/api/2/issue/$ISSUE_KEY/comment" --data @- > /dev/null
