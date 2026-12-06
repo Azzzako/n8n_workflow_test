@@ -10,6 +10,16 @@ on:
         description: Clave del ticket de Jira (p. ej. APR-123)
         required: true
         type: string
+      author_name:
+        description: Autor del commit (quien envió el bug a desarrollo). Vacío = bot.
+        required: false
+        type: string
+        default: ''
+      author_email:
+        description: Correo del autor del commit. Vacío = bot.
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: write
@@ -176,17 +186,40 @@ jobs:
           fi
           echo "changed=true" >> "$GITHUB_OUTPUT"
 
+      # Si existe la GitHub App de la plataforma, el PR lo abre ella (con su
+      # nombre y disparando el CI); si no, el bot de GitHub Actions.
+      - name: Token de la GitHub App
+        id: app
+        if: steps.changes.outputs.changed == 'true' && vars.BUG_APP_CLIENT_ID != ''
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.BUG_APP_CLIENT_ID }}
+          private-key: ${{ secrets.BUG_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
       - name: Commit, push y PR en borrador
         id: pr
         if: steps.changes.outputs.changed == 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
           BRANCH: ${{ steps.issue.outputs.branch }}
           KIND: ${{ steps.issue.outputs.kind }}
           SUMMARY: ${{ steps.issue.outputs.summary }}
+          IN_AUTHOR_NAME: ${{ inputs.author_name }}
+          IN_AUTHOR_EMAIL: ${{ inputs.author_email }}
         run: |
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          # Autor: quien envió el bug (si llega un nombre y un correo válidos);
+          # si no, el bot. Claude va siempre como coautor.
+          author_name=$(printf %s "$IN_AUTHOR_NAME" | tr -d '\r\n<>' | cut -c1-100)
+          author_email=$(printf %s "$IN_AUTHOR_EMAIL" | tr -d '[:space:]<>')
+          if [[ -n "$author_name" && "$author_email" =~ ^[^@]+@[^@]+$ ]]; then
+            git config user.name "$author_name"
+            git config user.email "$author_email"
+          else
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          fi
           git switch -c "$BRANCH"
           git commit -q -F - <<EOF
           $KIND($ISSUE_KEY): $SUMMARY
