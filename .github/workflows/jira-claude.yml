@@ -137,15 +137,25 @@ jobs:
 
           sed "s|__ISSUE_DIR__|$ISSUE_DIR|g" .github/jira-claude/prompt.md > "$ISSUE_DIR/prompt.md"
 
+          # La salida va a un archivo para el resumen; si claude falla, se
+          # imprime en el log (si no, el paso muere sin decir por qué).
+          set +e
           claude -p "$(cat "$ISSUE_DIR/prompt.md")" \
             --model "$CLAUDE_MODEL" \
             --max-turns 40 \
             --add-dir "$ISSUE_DIR" \
             --allowedTools "Read,Edit,Write,Glob,Grep,Bash(git status:*),Bash(git diff:*)" \
             --disallowedTools "WebFetch,WebSearch" \
-            --output-format text > "$ISSUE_DIR/claude-summary.md"
+            --output-format text > "$ISSUE_DIR/claude-summary.md" 2>&1
+          status=$?
+          set -e
 
           cat "$ISSUE_DIR/claude-summary.md" >> "$GITHUB_STEP_SUMMARY"
+          if [[ $status -ne 0 ]]; then
+            echo "::error::claude terminó con código $status"
+            cat "$ISSUE_DIR/claude-summary.md"
+            exit "$status"
+          fi
 
       - name: Revisar los cambios
         id: changes
