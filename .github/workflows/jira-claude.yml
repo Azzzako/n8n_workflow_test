@@ -24,7 +24,8 @@ env:
   BASE_BRANCH: main
   FRONT_LABEL: ${{ vars.JIRA_FRONT_LABEL || 'claude' }}
   CLAUDE_MODEL: ${{ vars.CLAUDE_MODEL || 'claude-opus-5-5' }}
-  JIRA_BASE_URL: ${{ vars.JIRA_BASE_URL }}
+  # Sitio de Jira de pruebas. Se puede sobrescribir con la variable JIRA_BASE_URL.
+  JIRA_BASE_URL: ${{ vars.JIRA_BASE_URL || 'https://rttndevelop.atlassian.net' }}
   RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
 jobs:
